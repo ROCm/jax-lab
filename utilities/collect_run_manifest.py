@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -77,7 +78,7 @@ def wheels_sha_raw():
 
 def jax_packages_raw():
     p = subprocess.run(
-        ["python3", "-m", "pip", "list", "--format=freeze"],
+        [sys.executable, "-m", "pip", "list", "--format=freeze"],
         capture_output=True,
         text=True,
     )
