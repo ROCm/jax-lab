@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import statistics
 from pathlib import Path
@@ -19,7 +20,7 @@ def read_text(path: str) -> str:
 
 def parse_number(line: str, key: str) -> Optional[float]:
     match = re.search(
-        rf"{re.escape(key)}\s*[:=]\s*([-+]?[0-9]*\.?[0-9]+)",
+        rf"{re.escape(key)}\s*[:=]\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)",
         line,
     )
     return float(match.group(1)) if match else None
@@ -46,6 +47,8 @@ def parse_samples(log: str, metric: dict) -> list[dict]:
         value = parse_number(line, metric["value"])
         if value is None:
             continue
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite sample for metric {metric['value']!r}")
 
         step = 0
         if metric.get("step"):
@@ -123,13 +126,50 @@ def better_from_chain(spec: dict, from_name: str) -> Optional[str]:
     return None
 
 
+def calculate_baseline(spec: dict, workload: str, references: list[str]) -> None:
+    if len(references) != 3:
+        raise ValueError("exactly three reference results are required")
+    comparisons = [
+        (name, metric) for name, metric in spec["metrics"].items()
+        if metric["role"] == "comparison"
+    ]
+    if not comparisons:
+        raise ValueError("no comparison metrics configured")
+    reference_results = [json.loads(read_text(path)) for path in references]
+    if any(result["cmp_code"] != 0 for result in reference_results):
+        raise ValueError("reference metric extraction failed")
+    # Validate every metric before changing the specification.
+    updates = []
+    for name, metric in comparisons:
+        values = []
+        for result in reference_results:
+            matches = [
+                row["value"] for row in result["results"]
+                if row["metric"] == metric["from"]
+            ]
+            if len(matches) != 1 or not math.isfinite(matches[0]) or matches[0] <= 0:
+                raise ValueError(f"invalid reference metric for {name!r}")
+            values.append(matches[0])
+        updates.append((metric, statistics.median(values)))
+    key = workload.replace("-", "_").replace(".", "_")
+    for metric, value in updates:
+        if metric.get("baseline") is not None:
+            metric["baseline"] = value
+            continue
+        if metric.get("baselines") is None:
+            metric["baselines"] = {}
+        metric["baselines"][key] = value
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Compare benchmark log metrics against benchspec.yml"
     )
     parser.add_argument("--benchspec", required=True)
     parser.add_argument("--workload", required=True)
-    parser.add_argument("--log", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--log")
+    mode.add_argument("--calculate-baseline", nargs=3, metavar="JSON")
     parser.add_argument(
         "--skip-comparison",
         action="store_true",
@@ -138,6 +178,13 @@ def main() -> int:
     args = parser.parse_args()
 
     spec = yaml.safe_load(read_text(args.benchspec)) or {}
+    if args.calculate_baseline:
+        calculate_baseline(spec, args.workload, args.calculate_baseline)
+        path = Path(args.benchspec)
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(yaml.safe_dump(spec, sort_keys=False))
+        temporary.replace(path)
+        return 0
     log = read_text(args.log)
 
     values = {}
@@ -180,7 +227,11 @@ def main() -> int:
             measured = values[from_name][-1]
             baseline = baseline_for(metric, args.workload)
             if baseline is None:
-                continue
+                raise ValueError(
+                    f"missing baseline for comparison {name!r}, workload {args.workload!r}"
+                )
+            if not math.isfinite(baseline) or baseline <= 0:
+                raise ValueError(f"invalid baseline for comparison {name!r}: {baseline}")
             better = metric.get("better") or better_from_chain(spec, from_name)
 
             if not better:
